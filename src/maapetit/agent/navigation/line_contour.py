@@ -33,6 +33,7 @@ from maapetit.agent.img_types import Frame
 from maapetit.agent.navigation import controller as _nav_ctrl
 from maapetit.agent.navigation.controller import ForegroundInput
 from maapetit.agent.navigation.line_route import pitch_to_top_down
+from maapetit.agent.navigation.pond_line import pond_line_mask
 from maapetit.agent.tree_chopping_line import detect_route_line
 from maapetit.agent.tree_chopping_vision import PLAYER_TILE_CENTER_XY, build_player_sprite_mask
 
@@ -50,6 +51,10 @@ _TURNAROUND_MIN_DX: int = 1500
 _TURNAROUND_MAX_DX: int = 3800
 _TURNAROUND_LOCK_BEARING_DEG: float = 24.0
 _TURNAROUND_LOCK_REACH_PX: float = 135.0
+# 白线丢失时朝最近白线走回去（挂线半径之外的距离仍可返回）
+GUIDE_BACK_MAX_DIST_PX: float = 950.0
+GUIDE_BACK_MIN_OFF_PX: float = 70.0
+GUIDE_BACK_MIN_AREA: int = 260
 
 
 @dataclass(frozen=True)
@@ -327,6 +332,79 @@ def plan_white_line_contour_2d(
         reach_px=reach_px,
         rear_px=rear_px,
         mask_px=mask_px,
+    )
+
+
+def guide_back_to_line(
+    frame: Frame,
+    plan: LineContour2DPlan,
+    *,
+    mask: Frame | None = None,
+    max_dist_px: float = GUIDE_BACK_MAX_DIST_PX,
+    min_off_px: float = GUIDE_BACK_MIN_OFF_PX,
+    min_area: int = GUIDE_BACK_MIN_AREA,
+) -> LineContour2DPlan | None:
+    """找不到白线时，改写成「朝最近的白线走回去」的合成规划；没有可用白线则返回 `None`。
+
+    实拍证据：抛竿点通常站在水边，脚下与白线相距 200~650 px，而 `plan_white_line_contour_2d`
+    只认脚前方那一段（挂线半径 380 px）。于是返回 `found=False` + `at_dead_end=(rear_px>=900)`，
+    巡逻状态机把后者当成「到达白线终点」，原地 180° 掉头，下一帧再撞同一个判定，
+    最终在两个拐角之间来回卡死（日志：「已到达白线终点，平滑旋转 180° 掉头沿白线往返巡逻」）。
+
+    返回的 plan 只描述「往哪个方向走、大概多远」，`reach_px` 取距离本身，供状态机判断
+    仍是「沿线前进」而不是「掉头」。
+    """
+    if plan.found or frame is None or getattr(frame, "size", 0) == 0:
+        return None
+    if mask is None:
+        mask = pond_line_mask(frame)
+    if mask is None or mask.size == 0 or int(np.count_nonzero(mask)) < min_area:
+        return None
+
+    clean = _mask_hud_and_player(mask)
+    h, w = clean.shape[:2]
+    px = float(PLAYER_TILE_CENTER_XY[0]) * w / 1280.0
+    py = float(PLAYER_TILE_CENTER_XY[1]) * h / 720.0
+
+    n, lbl, stats, _ = cv2.connectedComponentsWithStats(clean, connectivity=8)
+    best: tuple[float, float, float] | None = None
+    for i in range(1, n):
+        if int(stats[i, cv2.CC_STAT_AREA]) < min_area:
+            continue
+        x0, y0 = int(stats[i, cv2.CC_STAT_LEFT]), int(stats[i, cv2.CC_STAT_TOP])
+        bw, bh = int(stats[i, cv2.CC_STAT_WIDTH]), int(stats[i, cv2.CC_STAT_HEIGHT])
+        ys, xs = np.where(lbl[y0 : y0 + bh, x0 : x0 + bw] == i)
+        if xs.size == 0:
+            continue
+        sx = xs.astype(np.float32) + float(x0)
+        sy = ys.astype(np.float32) + float(y0)
+        dd = np.hypot(sx - px, sy - py)
+        k = int(np.argmin(dd))
+        d = float(dd[k])
+        if d > max_dist_px:
+            continue
+        if best is None or d < best[0]:
+            best = (d, float(sx[k]), float(sy[k]))
+    if best is None:
+        return None
+
+    dist, tx, ty = best
+    if dist < min_off_px:
+        return None  # 已经贴着线了：交给原始规划器，别抢分支
+    bearing = math.degrees(math.atan2(tx - px, max(1.0, (py - ty) / _FORESHORTENING_Y)))
+    bearing = max(-178.0, min(178.0, bearing))
+    return LineContour2DPlan(
+        found=True,
+        at_dead_end=False,
+        bearing_deg=bearing,
+        preview_bearing_deg=bearing,
+        seed_xy=(tx, ty),
+        target_xy=(tx, ty),
+        preview_xy=(tx, ty),
+        dist_to_line_px=dist,
+        reach_px=max(180.0, dist),
+        rear_px=plan.rear_px,
+        mask_px=plan.mask_px,
     )
 
 

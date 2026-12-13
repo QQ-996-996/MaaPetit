@@ -21,6 +21,12 @@ import numpy as np
 from maapetit.agent.coastal_ai import _OnnxNet, _infer_net, _load_onnx_net, _net_backend_name
 from maapetit.agent.daily.runtime import RESOURCE
 from maapetit.agent.img_types import Frame, MaskBool
+from maapetit.agent.navigation.pond_line import (
+    drop_giant_blobs,
+    line_is_usable,
+    pond_line_mask,
+    teal_water_mask,
+)
 from maapetit.agent.ort_ctypes import OrtCtypesSession
 from maapetit.agent.tree_chopping_vision import build_player_sprite_mask
 
@@ -256,6 +262,18 @@ class InlandSegmenterAI:
             if int(np.count_nonzero(wl_cv)) > 0:
                 wl_full = cv2.bitwise_or(wl_full, wl_cv)
                 wl_full[wa_full > 0] = 0
+            # 雪原石板路渔场：路面正中一条淡蓝白线，既不是耕种土路也不是绿茵场，
+            # 模型与上面的褐色土壤补强都吃不到，这里用场景检测器兜底（够长才采纳）。
+            wl_pond = pond_line_mask(bgr)
+            if line_is_usable(wl_pond):
+                wl_full = cv2.bitwise_or(drop_giant_blobs(wl_full), wl_pond)
+                shore = cv2.erode(wa_full, k3, iterations=1)
+                if shore.size:
+                    wl_full[shore > 0] = 0
+        if bgr.ndim == 3 and int(np.count_nonzero(wa_full)) < 2500:
+            wa_pond = teal_water_mask(bgr)
+            if wa_pond.size and int(np.count_nonzero(wa_pond)) >= 0.015 * float(h * w):
+                wa_full = cv2.bitwise_or(wa_full, wa_pond)
         return InlandSegResult(
             white_line_mask=wl_full,
             water_mask=wa_full,

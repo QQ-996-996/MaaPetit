@@ -123,6 +123,7 @@ from maapetit.agent.navigation.beacon_nav import SPRINT_GLOW_ROI, VK_LSHIFT, _is
 from maapetit.agent.navigation.controller import ForegroundInput, relative_camera
 from maapetit.agent.navigation.line_contour import (
     LineContour2DPlan,
+    guide_back_to_line,
     plan_white_line_contour_2d,
     should_white_line_sprint,
     smooth_white_line_turnaround,
@@ -713,6 +714,13 @@ class _ContinuousLinePatrol:
         tick_s: float = PATROL_TICK_S,
     ) -> tuple[Literal["moved", "pivoted", "turned_around", "route_end", "corner_needs_camera", "line_lost"], float]:
         """Execute one continuous Pure Pursuit step; returns `(status, approx_forward_px)`."""
+        # 挂线失败不等于「到达白线终点」：抛竿后站在水边、白线在脚前方 380 px 之外时，
+        # 规划器会返回 found=False + at_dead_end=True，直接进下面的掉头分支就会在两岸之间
+        # 反复 180°。先尝试朝最近的白线走回去（本帧白线掩膜里确实有线才会接管）。
+        if not plan.found and align_camera:
+            recovery = guide_back_to_line(frame, plan)
+            if recovery is not None:
+                plan = recovery
         if plan.at_dead_end:
             self.pivot_lock_sign = 0
             self._pivot_lock_ticks = 0
